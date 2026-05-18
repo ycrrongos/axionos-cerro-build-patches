@@ -1,0 +1,4 @@
+runtime_resource_overlay {
+    name: "SystemUIResCerro",
+    device_specific: true,
+}

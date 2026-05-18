@@ -1,0 +1,5 @@
+# 在 device/nubia/sm8650-common/vendor.prop 中确保仅有这一处定义：
+persist.vendor.radio.enableadvancedscan=false
+#
+# 不要在 device/nubia/cerro/vendor.prop 再次写同名键，
+# 否则 vendor/build.prop 拼接时会 duplicate sysprop 导致编译失败。

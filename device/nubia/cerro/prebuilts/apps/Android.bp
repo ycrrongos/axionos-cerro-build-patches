@@ -1,0 +1,43 @@
+android_app_import {
+    name: "GboardPrebuilt",
+    apk: "Gboard/Gboard.apk",
+    overrides: ["LatinIME"],
+    presigned: true,
+    preprocessed: true,
+    dex_preopt: {
+        enabled: false,
+    },
+}
+
+android_app_import {
+    name: "ViaBrowserPrebuilt",
+    apk: "Via/Via.apk",
+    overrides: ["Jelly"],
+    presigned: true,
+    preprocessed: true,
+    dex_preopt: {
+        enabled: false,
+    },
+}
+
+android_app_import {
+    name: "AndroidSystemWebViewPrebuilt",
+    apk: "WebView/AndroidSystemWebView.apk",
+    overrides: ["webview"],
+    presigned: true,
+    preprocessed: true,
+    dex_preopt: {
+        enabled: false,
+    },
+}
+
+android_app_import {
+    name: "AGCPrebuilt",
+    apk: "AGC/AGC8.7.250.apk",
+    overrides: ["Aperture"],
+    certificate: "platform",
+    dex_preopt: {
+        enabled: false,
+    },
+}
+

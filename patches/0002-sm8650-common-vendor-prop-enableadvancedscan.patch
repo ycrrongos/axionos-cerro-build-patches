@@ -1,0 +1,13 @@
+diff --git a/vendor.prop b/vendor.prop
+index 4e43411..72b4a6b 100644
+--- a/vendor.prop
++++ b/vendor.prop
+@@ -247,7 +247,7 @@ persist.vendor.radio.5g_mode_pref=0
+ persist.vendor.radio.add_power_save=1
+ persist.vendor.radio.apm_sim_not_pwdn=1
+ persist.vendor.radio.custom_ecc=1
+-persist.vendor.radio.enableadvancedscan=true
++persist.vendor.radio.enableadvancedscan=false
+ persist.vendor.radio.nsa_cell_size=10
+ persist.vendor.radio.procedure_bytes=SKIP
+ persist.vendor.radio.redir_party_num=1
