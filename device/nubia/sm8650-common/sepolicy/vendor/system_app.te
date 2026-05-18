@@ -1,0 +1,6 @@
+# GameSpace (android.uid.system / system_app): CPU cpufreq + KGSL sysfs for super performance mode.
+allow system_app sysfs_devices_system_cpu:file rw_file_perms;
+allow system_app sysfs_devices_system_cpu:lnk_file r_file_perms;
+
+allow system_app vendor_sysfs_kgsl:file rw_file_perms;
+allow system_app vendor_sysfs_kgsl:lnk_file r_file_perms;

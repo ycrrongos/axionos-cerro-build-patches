@@ -1,0 +1,805 @@
+diff --git a/app/src/main/java/io/chaldeaprjkt/gamespace/data/SessionHardwareFreq.kt b/app/src/main/java/io/chaldeaprjkt/gamespace/data/SessionHardwareFreq.kt
+new file mode 100644
+index 0000000..931a842
+--- /dev/null
++++ b/app/src/main/java/io/chaldeaprjkt/gamespace/data/SessionHardwareFreq.kt
+@@ -0,0 +1,172 @@
++/*
++ * Copyright (C) 2021 Chaldeaprjkt
++ *               2022 crDroid Android Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ */
++package io.chaldeaprjkt.gamespace.data
++
++import androidx.annotation.Keep
++import java.io.File
++
++/**
++ * Captures CPU cpufreq + KGSL sysfs state, applies an in-session maximum-frequency lock,
++ * and restores from the captured snapshot on session end.
++ */
++object SessionHardwareFreq {
++
++    private const val CPU_SYS = "/sys/devices/system/cpu"
++    private const val KGSL = "/sys/class/kgsl/kgsl-3d0"
++
++    @Keep
++    data class CpuPolicySnapshot(
++        val policyPath: String,
++        val governor: String?,
++        val scalingMinFreq: String?,
++        val scalingMaxFreq: String?,
++    )
++
++    @Keep
++    data class GpuKgslSnapshot(
++        val minPwrlevel: String?,
++        val maxPwrlevel: String?,
++        val thermalPwrlevel: String?,
++        val pwrscale: String?,
++    )
++
++    @Keep
++    data class HardwareFreqSnapshot(
++        val cpuPolicies: List<CpuPolicySnapshot>? = emptyList(),
++        val gpu: GpuKgslSnapshot? = null,
++    )
++
++    fun capturePreLockSnapshot(): HardwareFreqSnapshot {
++        val cpu = enumerateCpufreqDirs().mapNotNull { dir ->
++            val gov = readTrimmed(File(dir, "scaling_governor"))
++            val minf = readTrimmed(File(dir, "scaling_min_freq"))
++            val maxf = readTrimmed(File(dir, "scaling_max_freq"))
++            if (gov == null && minf == null && maxf == null) null
++            else CpuPolicySnapshot(dir.canonicalPath, gov, minf, maxf)
++        }
++        val gpuDir = File(KGSL)
++        val gpu = if (gpuDir.isDirectory) {
++            GpuKgslSnapshot(
++                minPwrlevel = readTrimmed(File(gpuDir, "min_pwrlevel")),
++                maxPwrlevel = readTrimmed(File(gpuDir, "max_pwrlevel")),
++                thermalPwrlevel = readTrimmed(File(gpuDir, "thermal_pwrlevel")),
++                pwrscale = readTrimmed(File(gpuDir, "pwrscale")),
++            )
++        } else {
++            null
++        }
++        return HardwareFreqSnapshot(cpuPolicies = cpu, gpu = gpu)
++    }
++
++    fun applyMaxLock(snapshot: HardwareFreqSnapshot) {
++        lockCpuMax(snapshot.cpuPolicies.orEmpty())
++        snapshot.gpu?.let { lockGpuMax() }
++    }
++
++    fun restore(snapshot: HardwareFreqSnapshot) {
++        snapshot.gpu?.let { restoreGpu(it) }
++        restoreCpu(snapshot.cpuPolicies.orEmpty())
++    }
++
++    private fun enumerateCpufreqDirs(): List<File> {
++        val cpufreqRoot = File(CPU_SYS, "cpufreq")
++        if (cpufreqRoot.isDirectory) {
++            val policies = cpufreqRoot.listFiles()
++                ?.filter { it.isDirectory && it.name.startsWith("policy") }
++                ?.sortedBy { it.name.removePrefix("policy").toIntOrNull() ?: 0 }
++            if (!policies.isNullOrEmpty()) return policies
++        }
++        val root = File(CPU_SYS)
++        return root.listFiles()
++            ?.filter { it.isDirectory && it.name.matches(Regex("cpu\\d+")) }
++            ?.mapNotNull { cpu ->
++                val cpufreq = File(cpu, "cpufreq")
++                if (cpufreq.isDirectory) cpufreq else null
++            }
++            ?.distinctBy { it.canonicalPath }
++            .orEmpty()
++    }
++
++    private fun lockCpuMax(policies: List<CpuPolicySnapshot>) {
++        for (p in policies) {
++            val dir = File(p.policyPath)
++            val maxHz = readTrimmed(File(dir, "cpuinfo_max_freq")) ?: continue
++            val avail = readTrimmed(File(dir, "scaling_available_governors"))
++            if (avail != null && avail.split(Regex("\\s+")).contains("performance")) {
++                writeSysfs(File(dir, "scaling_governor"), "performance")
++            } else {
++                writeSysfs(File(dir, "scaling_max_freq"), maxHz)
++                writeSysfs(File(dir, "scaling_min_freq"), maxHz)
++            }
++        }
++    }
++
++    private fun restoreCpu(policies: List<CpuPolicySnapshot>) {
++        for (p in policies) {
++            val dir = File(p.policyPath)
++            val minHz = p.scalingMinFreq?.toLongOrNull()
++            val maxHz = p.scalingMaxFreq?.toLongOrNull()
++            val infoMax = readTrimmed(File(dir, "cpuinfo_max_freq"))?.toLongOrNull()
++            if (infoMax != null) {
++                writeSysfs(File(dir, "scaling_max_freq"), infoMax.toString())
++            }
++            if (minHz != null) writeSysfs(File(dir, "scaling_min_freq"), minHz.toString())
++            if (maxHz != null) writeSysfs(File(dir, "scaling_max_freq"), maxHz.toString())
++            p.governor?.let { writeSysfs(File(dir, "scaling_governor"), it) }
++        }
++    }
++
++    private fun lockGpuMax() {
++        val dir = File(KGSL)
++        if (!dir.isDirectory) return
++        val maxMhz = parseMaxMhzFromFreqTable(dir) ?: parseMaxMhzFromGpuAvailable(dir) ?: return
++        writeSysfs(File(dir, "pwrscale"), "0")
++        writeSysfs(File(dir, "thermal_pwrlevel"), "0")
++        writeSysfs(File(dir, "max_pwrlevel"), "0")
++        writeSysfs(File(dir, "min_pwrlevel"), "0")
++        writeSysfs(File(dir, "min_clock_mhz"), maxMhz.toString())
++    }
++
++    private fun restoreGpu(s: GpuKgslSnapshot) {
++        val dir = File(KGSL)
++        if (!dir.isDirectory) return
++        s.maxPwrlevel?.let { writeSysfs(File(dir, "max_pwrlevel"), it) }
++        s.minPwrlevel?.let { writeSysfs(File(dir, "min_pwrlevel"), it) }
++        s.thermalPwrlevel?.let { writeSysfs(File(dir, "thermal_pwrlevel"), it) }
++        s.pwrscale?.let { writeSysfs(File(dir, "pwrscale"), it) }
++    }
++
++    private fun parseMaxMhzFromFreqTable(dir: File): Int? {
++        val raw = readTrimmed(File(dir, "freq_table_mhz")) ?: return null
++        return raw.split(Regex("\\s+"))
++            .mapNotNull { it.toIntOrNull() }
++            .maxOrNull()
++    }
++
++    private fun parseMaxMhzFromGpuAvailable(dir: File): Int? {
++        val raw = readTrimmed(File(dir, "gpu_available_frequencies")) ?: return null
++        val maxHz = raw.split(Regex("\\s+")).mapNotNull { it.toLongOrNull() }.maxOrNull() ?: return null
++        return (maxHz / 1_000_000L).toInt()
++    }
++
++    private fun readTrimmed(f: File): String? = try {
++        f.readText().trim().takeIf { it.isNotEmpty() }
++    } catch (_: Exception) {
++        null
++    }
++
++    private fun writeSysfs(f: File, value: String): Boolean = try {
++        f.writeText(value)
++        true
++    } catch (_: Exception) {
++        false
++    }
++}
+diff --git a/app/src/main/java/io/chaldeaprjkt/gamespace/data/AppSettings.kt b/app/src/main/java/io/chaldeaprjkt/gamespace/data/AppSettings.kt
+index 6e2ba08..811dd3a 100644
+--- a/app/src/main/java/io/chaldeaprjkt/gamespace/data/AppSettings.kt
++++ b/app/src/main/java/io/chaldeaprjkt/gamespace/data/AppSettings.kt
+@@ -95,6 +95,22 @@ class AppSettings @Inject constructor(private val context: Context) {
+         get() = db.getBoolean(KEY_AUTO_DND, false)
+         set(value) = db.edit().putBoolean(KEY_AUTO_DND, value).apply()
+ 
++    var noAdbEnabled
++        get() = db.getBoolean(KEY_ADB_DISABLE, false)
++        set(it) = db.edit().putBoolean(KEY_ADB_DISABLE, it).apply()
++
++    var force120Hz
++        get() = db.getBoolean(KEY_FORCE_120HZ, false)
++        set(value) = db.edit().putBoolean(KEY_FORCE_120HZ, value).apply()
++
++    var superPerformanceMode
++        get() = db.getBoolean(KEY_SUPER_PERFORMANCE_MODE, false)
++        set(value) = db.edit().putBoolean(KEY_SUPER_PERFORMANCE_MODE, value).apply()
++
++    var relaxedThermalPolicy
++        get() = db.getBoolean(KEY_RELAXED_THERMAL_POLICY, false)
++        set(value) = db.edit().putBoolean(KEY_RELAXED_THERMAL_POLICY, value).apply()
++
+     companion object {
+         const val KEY_AUTO_BRIGHTNESS_DISABLE = "gamespace_auto_brightness_disabled"
+         const val KEY_3SCREENSHOT_DISABLE = "gamespace_tfgesture_disabled"
+@@ -111,5 +127,9 @@ class AppSettings @Inject constructor(private val context: Context) {
+         const val KEY_CALL_OVERLAY_ENABLED = "call_overlay_enabled"
+         const val KEY_ICON_IDLE_ALPHA = "gamespace_icon_idle_alpha"
+         const val KEY_AUTO_DND = "gamespace_auto_dnd"
++        const val KEY_ADB_DISABLE = "gamespace_adb_disabled"
++        const val KEY_FORCE_120HZ = "gamespace_force_120hz"
++        const val KEY_SUPER_PERFORMANCE_MODE = "gamespace_super_performance_mode"
++        const val KEY_RELAXED_THERMAL_POLICY = "gamespace_relaxed_thermal_policy"
+     }
+ }
+diff --git a/app/src/main/java/io/chaldeaprjkt/gamespace/data/GameSession.kt b/app/src/main/java/io/chaldeaprjkt/gamespace/data/GameSession.kt
+index 41aa5cf..8614e3a 100644
+--- a/app/src/main/java/io/chaldeaprjkt/gamespace/data/GameSession.kt
++++ b/app/src/main/java/io/chaldeaprjkt/gamespace/data/GameSession.kt
+@@ -55,12 +55,29 @@ class GameSession @Inject constructor(
+     fun register(sessionName: String) {
+         if (state?.packageName != sessionName) unregister()
+ 
++        val hwFreqSnapshot = if (appSettings.superPerformanceMode) {
++            try {
++                val snap = SessionHardwareFreq.capturePreLockSnapshot()
++                SessionHardwareFreq.applyMaxLock(snap)
++                snap
++            } catch (_: Exception) {
++                null
++            }
++        } else {
++            null
++        }
++
+         state = SessionState(
+             packageName = sessionName,
+             autoBrightness = systemSettings.autoBrightness,
+             headsup = systemSettings.headsup,
+             threeScreenshot = systemSettings.threeScreenshot,
+             ringerMode = audioManager.ringerModeInternal,
++            adbEnabled = systemSettings.adbEnabled,
++            peakRefreshRate = systemSettings.peakRefreshRate,
++            minRefreshRate = systemSettings.minRefreshRate,
++            lowPowerMode = systemSettings.lowPowerMode,
++            hardwareFreqSnapshot = hwFreqSnapshot,
+         )
+         if (appSettings.noAutoBrightness) {
+             systemSettings.autoBrightness = false
+@@ -71,9 +88,19 @@ class GameSession @Inject constructor(
+         if (appSettings.noThreeScreenshot) {
+             systemSettings.threeScreenshot = 0
+         }
++        if (appSettings.noAdbEnabled) {
++            systemSettings.adbEnabled = false
++        }
+         if (appSettings.ringerMode != 3) {
+             audioManager.ringerModeInternal = appSettings.ringerMode
+         }
++        if (appSettings.force120Hz) {
++            systemSettings.peakRefreshRate = 120f
++            systemSettings.minRefreshRate = 120f
++        }
++        if (appSettings.superPerformanceMode) {
++            systemSettings.lowPowerMode = 0
++        }
+     }
+ 
+     fun unregister() {
+@@ -87,9 +114,22 @@ class GameSession @Inject constructor(
+         if (appSettings.noThreeScreenshot) {
+             systemSettings.threeScreenshot = orig.threeScreenshot
+         }
++        if (appSettings.noAdbEnabled) {
++            orig.adbEnabled?.let { systemSettings.adbEnabled = it }
++        }
+         if (appSettings.ringerMode != 3) {
+             audioManager.ringerModeInternal = orig.ringerMode
+         }
++        if (appSettings.force120Hz) {
++            orig.peakRefreshRate?.let { systemSettings.peakRefreshRate = it }
++            orig.minRefreshRate?.let { systemSettings.minRefreshRate = it }
++        }
++        try {
++            orig.hardwareFreqSnapshot?.let { SessionHardwareFreq.restore(it) }
++        } catch (_: Exception) {
++            // Keep session teardown resilient even with stale/corrupted persisted snapshots.
++        }
++        systemSettings.lowPowerMode = orig.lowPowerMode
+         state = null
+     }
+ 
+diff --git a/app/src/main/java/io/chaldeaprjkt/gamespace/data/SessionState.kt b/app/src/main/java/io/chaldeaprjkt/gamespace/data/SessionState.kt
+index 967637e..2f59182 100644
+--- a/app/src/main/java/io/chaldeaprjkt/gamespace/data/SessionState.kt
++++ b/app/src/main/java/io/chaldeaprjkt/gamespace/data/SessionState.kt
+@@ -26,4 +26,9 @@ data class SessionState(
+     var headsup: Boolean? = null,
+     var threeScreenshot: Int = 0,
+     var ringerMode: Int = AudioManager.RINGER_MODE_NORMAL,
++    var adbEnabled: Boolean? = null,
++    var peakRefreshRate: Float? = null,
++    var minRefreshRate: Float? = null,
++    var lowPowerMode: Int = 0,
++    var hardwareFreqSnapshot: SessionHardwareFreq.HardwareFreqSnapshot? = null,
+ )
+diff --git a/app/src/main/java/io/chaldeaprjkt/gamespace/data/SystemSettings.kt b/app/src/main/java/io/chaldeaprjkt/gamespace/data/SystemSettings.kt
+index 4206ef0..fafd22d 100644
+--- a/app/src/main/java/io/chaldeaprjkt/gamespace/data/SystemSettings.kt
++++ b/app/src/main/java/io/chaldeaprjkt/gamespace/data/SystemSettings.kt
+@@ -22,8 +22,6 @@ import android.provider.Settings
+ import io.chaldeaprjkt.gamespace.utils.GameModeUtils
+ import javax.inject.Inject
+ 
+-import lineageos.providers.LineageSettings
+-
+ class SystemSettings @Inject constructor(
+     context: Context,
+     private val gameModeUtils: GameModeUtils
+@@ -97,6 +95,60 @@ class SystemSettings @Inject constructor(
+             )
+         }
+ 
++    var peakRefreshRate: Float?
++        get() = try {
++            Settings.System.getFloatForUser(
++                resolver,
++                Settings.System.PEAK_REFRESH_RATE,
++                Float.NaN,
++                UserHandle.USER_CURRENT,
++            ).takeUnless { it.isNaN() }
++        } catch (_: Settings.SettingNotFoundException) {
++            null
++        }
++        set(value) {
++            if (value == null) {
++                Settings.System.putStringForUser(
++                    resolver, Settings.System.PEAK_REFRESH_RATE, null, UserHandle.USER_CURRENT)
++            } else {
++                Settings.System.putFloatForUser(
++                    resolver, Settings.System.PEAK_REFRESH_RATE, value, UserHandle.USER_CURRENT)
++            }
++        }
++
++    var minRefreshRate: Float?
++        get() = try {
++            Settings.System.getFloatForUser(
++                resolver,
++                Settings.System.MIN_REFRESH_RATE,
++                Float.NaN,
++                UserHandle.USER_CURRENT,
++            ).takeUnless { it.isNaN() }
++        } catch (_: Settings.SettingNotFoundException) {
++            null
++        }
++        set(value) {
++            if (value == null) {
++                Settings.System.putStringForUser(
++                    resolver, Settings.System.MIN_REFRESH_RATE, null, UserHandle.USER_CURRENT)
++            } else {
++                Settings.System.putFloatForUser(
++                    resolver, Settings.System.MIN_REFRESH_RATE, value, UserHandle.USER_CURRENT)
++            }
++        }
++
++    var lowPowerMode: Int
++        get() = Settings.Global.getInt(resolver, Settings.Global.LOW_POWER_MODE, 0)
++        set(value) {
++            Settings.Global.putInt(resolver, Settings.Global.LOW_POWER_MODE, value)
++        }
++
++    var adbEnabled: Boolean
++        get() = Settings.Global.getInt(resolver, Settings.Global.ADB_ENABLED, 0) != 0
++        set(value) {
++            Settings.Global.putInt(resolver, Settings.Global.ADB_ENABLED, value.toInt())
++        }
++
+     var userGames
+         get() =
+             Settings.System.getStringForUser(
+diff --git a/app/src/main/java/io/chaldeaprjkt/gamespace/gamebar/SessionService.kt b/app/src/main/java/io/chaldeaprjkt/gamespace/gamebar/SessionService.kt
+index 35ba42f..1ce9f7b 100644
+--- a/app/src/main/java/io/chaldeaprjkt/gamespace/gamebar/SessionService.kt
++++ b/app/src/main/java/io/chaldeaprjkt/gamespace/gamebar/SessionService.kt
+@@ -21,18 +21,23 @@ import android.annotation.SuppressLint
+ import android.app.GameManager
+ import android.app.NotificationManager
+ import android.app.Service
++import android.content.BroadcastReceiver
+ import android.content.Context
+ import android.content.Intent
++import android.content.IntentFilter
+ import android.content.res.Configuration
++import android.os.Build
+ import android.os.Handler
+ import android.os.IBinder
+ import android.os.Looper
+ import android.os.UserHandle
+ import android.util.Log
+ import android.view.WindowManager
++import android.widget.Toast
+ import com.android.axion.platform.AxPlatformClient
+-import dagger.hilt.android.AndroidEntryPoint
+ import com.google.gson.Gson
++import dagger.hilt.android.AndroidEntryPoint
++import io.chaldeaprjkt.gamespace.R
+ import io.chaldeaprjkt.gamespace.data.AppSettings
+ import io.chaldeaprjkt.gamespace.data.GameSession
+ import io.chaldeaprjkt.gamespace.data.SystemSettings
+@@ -44,6 +49,11 @@ import io.chaldeaprjkt.gamespace.utils.GameModeUtils
+ import io.chaldeaprjkt.gamespace.utils.ScreenUtils
+ import io.chaldeaprjkt.gamespace.utils.isServiceRunning
+ import javax.inject.Inject
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.cancel
++import kotlinx.coroutines.launch
+ 
+ @AndroidEntryPoint(Service::class)
+ class SessionService : Hilt_SessionService() {
+@@ -68,6 +78,40 @@ class SessionService : Hilt_SessionService() {
+     private var dndEnabledByUs = false
+     private var previousDndFilter = NotificationManager.INTERRUPTION_FILTER_ALL
+ 
++    private val mainHandler = Handler(Looper.getMainLooper())
++    private val sessionJob = SupervisorJob()
++    private val sessionScope = CoroutineScope(sessionJob + Dispatchers.Main)
++
++    private var thermalProtectionTriggered = false
++
++    private val batteryReceiver = object : BroadcastReceiver() {
++        override fun onReceive(context: Context?, intent: Intent?) {
++            val thermalProtectionEnabled =
++                appSettings.superPerformanceMode || appSettings.relaxedThermalPolicy
++            if (!thermalProtectionEnabled || thermalProtectionTriggered) return
++            val tempDeci = intent?.getIntExtra("temperature", 0) ?: 0
++            val tempC = tempDeci / 10f
++            if (tempC >= THERMAL_CUTOFF_C) {
++                thermalProtectionTriggered = true
++                Toast.makeText(
++                    this@SessionService,
++                    getString(R.string.super_mode_overheat_warning),
++                    Toast.LENGTH_LONG
++                ).show()
++                mainHandler.postDelayed({
++                    stopSelf()
++                    val homeIntent = Intent(Intent.ACTION_MAIN).apply {
++                        addCategory(Intent.CATEGORY_HOME)
++                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++                    }
++                    startActivity(homeIntent)
++                }, OVERHEAT_EXIT_DELAY_MS)
++            }
++        }
++    }
++
++    private var batteryReceiverRegistered = false
++
+     @SuppressLint("WrongConstant")
+     override fun onCreate() {
+         super.onCreate()
+@@ -82,7 +126,6 @@ class SessionService : Hilt_SessionService() {
+         tileRepository.init(platform)
+ 
+         val windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+-        val mainHandler = Handler(Looper.getMainLooper())
+ 
+         mapperController = MapperController(
+             context = this,
+@@ -107,6 +150,15 @@ class SessionService : Hilt_SessionService() {
+             mapperController = mapperController,
+         )
+         sidebar.onCreate()
++
++        val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++            registerReceiver(batteryReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
++        } else {
++            @Suppress("DEPRECATION")
++            registerReceiver(batteryReceiver, filter)
++        }
++        batteryReceiverRegistered = true
+     }
+ 
+     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+@@ -138,19 +190,20 @@ class SessionService : Hilt_SessionService() {
+             Log.d(TAG, "Session already active for $packageName")
+             return
+         }
+-        
++
+         if (currentPackage != null) {
+             stopGameSession()
+         }
+-        
++
+         Log.i(TAG, "Starting game session for $packageName")
+         currentPackage = packageName
+-        
++        thermalProtectionTriggered = false
++
+         session.unregister()
+         session.register(packageName)
+-        
++
+         applyGameModeConfig(packageName)
+-        
++
+         applyAutoDnd()
+ 
+         sidebar.onGameStart(packageName)
+@@ -191,18 +244,35 @@ class SessionService : Hilt_SessionService() {
+     private fun applyGameModeConfig(app: String) {
+         val userGame = settings.userGames.firstOrNull { it.packageName == app }
+         val preferred = userGame?.mode ?: GameModeUtils.defaultPreferredMode
+-        
++
+         gameModeUtils.activeGame = userGame
+-        
++
+         val availableModes = gameManager.getAvailableGameModes(app)
+         if (availableModes.contains(preferred)) {
+             gameManager.setGameMode(app, preferred)
+         }
++        if (appSettings.superPerformanceMode) {
++            sessionScope.launch {
++                val modes = gameManager.getAvailableGameModes(app)
++                if (modes.contains(GameManager.GAME_MODE_PERFORMANCE)) {
++                    gameManager.setGameMode(app, GameManager.GAME_MODE_PERFORMANCE)
++                }
++            }
++        }
+     }
+ 
+     override fun onDestroy() {
+         Log.d(TAG, "SessionService destroyed")
+         stopGameSession()
++        sessionJob.cancel()
++        if (batteryReceiverRegistered) {
++            try {
++                unregisterReceiver(batteryReceiver)
++            } catch (_: IllegalArgumentException) {
++                // Already unregistered
++            }
++            batteryReceiverRegistered = false
++        }
+         tileRepository.dispose()
+         gameModeUtils.unbind()
+         danmakuService.destroy()
+@@ -216,6 +286,8 @@ class SessionService : Hilt_SessionService() {
+         const val ACTION_START = "game_start"
+         const val ACTION_STOP = "game_stop"
+         const val EXTRA_PACKAGE_NAME = "package_name"
++        private const val THERMAL_CUTOFF_C = 53f
++        private const val OVERHEAT_EXIT_DELAY_MS = 3000L
+ 
+         fun start(context: Context, app: String) {
+             if (!context.isServiceRunning(SessionService::class.java)) {
+diff --git a/app/src/main/java/io/chaldeaprjkt/gamespace/ui/screens/GameHubScreen.kt b/app/src/main/java/io/chaldeaprjkt/gamespace/ui/screens/GameHubScreen.kt
+index 9056566..f7cedaf 100644
+--- a/app/src/main/java/io/chaldeaprjkt/gamespace/ui/screens/GameHubScreen.kt
++++ b/app/src/main/java/io/chaldeaprjkt/gamespace/ui/screens/GameHubScreen.kt
+@@ -65,6 +65,7 @@ import androidx.compose.material.icons.outlined.VolunteerActivism
+ import androidx.compose.material.icons.rounded.MoreVert
+ import androidx.compose.material.icons.rounded.Settings
+ import androidx.compose.material.icons.rounded.SportsEsports
++import androidx.compose.material3.AlertDialog
+ import androidx.compose.material3.DropdownMenu
+ import androidx.compose.material3.DropdownMenuItem
+ import androidx.compose.material3.Slider
+@@ -73,6 +74,7 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+ import androidx.compose.material3.Icon
+ import androidx.compose.material3.MaterialTheme
+ import androidx.compose.material3.Text
++import androidx.compose.material3.TextButton
+ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.LaunchedEffect
+ import androidx.compose.runtime.getValue
+@@ -120,6 +122,11 @@ private const val PANEL_SETTINGS = 1
+ private const val PANEL_GAME_DETAILS = 2
+ private const val PANEL_ADD_GAME = 3
+ 
++private enum class HubSuperDangerKind {
++    PERFORMANCE,
++    THERMAL,
++}
++
+ @Composable
+ fun GameHubScreen(
+     viewModel: SettingsViewModel,
+@@ -529,6 +536,7 @@ private fun GlobalSettingsPanel(
+     onBack: () -> Unit,
+ ) {
+     val context = LocalContext.current
++    var dangerKind by remember { mutableStateOf<HubSuperDangerKind?>(null) }
+     var showQuickStart by remember { mutableStateOf(false) }
+     var installedApps by remember { mutableStateOf<List<QuickStartApp>>(emptyList()) }
+     val selectedPkgs = remember {
+@@ -561,6 +569,47 @@ private fun GlobalSettingsPanel(
+         }
+     }
+ 
++    dangerKind?.let { kind ->
++        AlertDialog(
++            onDismissRequest = { dangerKind = null },
++            title = {
++                Text(
++                    text = stringResource(R.string.super_mode_danger_dialog_title),
++                    style = MaterialTheme.typography.titleLarge,
++                    color = Color.White,
++                )
++            },
++            text = {
++                Text(
++                    text = stringResource(R.string.super_mode_danger_dialog_message),
++                    style = MaterialTheme.typography.bodyMedium,
++                    color = Color.White.copy(alpha = 0.85f),
++                )
++            },
++            confirmButton = {
++                TextButton(
++                    onClick = {
++                        when (kind) {
++                            HubSuperDangerKind.PERFORMANCE -> viewModel.updateSuperPerformance(true)
++                            HubSuperDangerKind.THERMAL -> viewModel.updateRelaxedThermal(true)
++                        }
++                        dangerKind = null
++                    }
++                ) {
++                    Text(stringResource(R.string.ok))
++                }
++            },
++            dismissButton = {
++                TextButton(onClick = { dangerKind = null }) {
++                    Text(stringResource(R.string.cancel))
++                }
++            },
++            containerColor = Color(0xFF2A2A35),
++            titleContentColor = Color.White,
++            textContentColor = Color.White,
++        )
++    }
++
+     Row(
+         modifier = Modifier
+             .fillMaxSize()
+@@ -617,6 +666,34 @@ private fun GlobalSettingsPanel(
+                         .verticalScroll(rememberScrollState()),
+                     verticalArrangement = Arrangement.spacedBy(4.dp),
+                 ) {
++                    HubSectionLabel(stringResource(R.string.super_mode_title))
++                    HubToggle(
++                        label = stringResource(R.string.super_mode_force_120hz_title),
++                        summary = stringResource(R.string.super_mode_force_120hz_summary),
++                        checked = viewModel.force120Hz,
++                        onCheckedChange = { viewModel.updateForce120Hz(it) },
++                    )
++                    HubToggle(
++                        label = stringResource(R.string.super_mode_performance_title),
++                        summary = stringResource(R.string.super_mode_performance_summary),
++                        checked = viewModel.superPerformanceMode,
++                        onCheckedChange = { enabled ->
++                            if (enabled) dangerKind = HubSuperDangerKind.PERFORMANCE
++                            else viewModel.updateSuperPerformance(false)
++                        },
++                    )
++                    HubToggle(
++                        label = stringResource(R.string.super_mode_thermal_title),
++                        summary = stringResource(R.string.super_mode_thermal_summary),
++                        checked = viewModel.relaxedThermalPolicy,
++                        onCheckedChange = { enabled ->
++                            if (enabled) dangerKind = HubSuperDangerKind.THERMAL
++                            else viewModel.updateRelaxedThermal(false)
++                        },
++                    )
++
++                    Spacer(modifier = Modifier.height(8.dp))
++
+                     HubToggle(
+                         label = stringResource(R.string.auto_brightness_disabled_title),
+                         checked = viewModel.noAutoBrightness,
+@@ -686,6 +763,7 @@ private fun HubToggle(
+     label: String,
+     checked: Boolean,
+     onCheckedChange: (Boolean) -> Unit,
++    summary: String? = null,
+ ) {
+     val trackColor = if (checked) Color.White.copy(alpha = 0.35f) else Color.White.copy(alpha = 0.08f)
+     val thumbColor = if (checked) Color.White else Color.White.copy(alpha = 0.3f)
+@@ -697,12 +775,21 @@ private fun HubToggle(
+             .padding(horizontal = 4.dp, vertical = 12.dp),
+         verticalAlignment = Alignment.CenterVertically,
+     ) {
+-        Text(
+-            text = label,
+-            style = MaterialTheme.typography.bodyMedium,
+-            color = Color.White.copy(alpha = 0.85f),
+-            modifier = Modifier.weight(1f),
+-        )
++        Column(modifier = Modifier.weight(1f)) {
++            Text(
++                text = label,
++                style = MaterialTheme.typography.bodyMedium,
++                color = Color.White.copy(alpha = 0.85f),
++            )
++            if (summary != null) {
++                Text(
++                    text = summary,
++                    style = MaterialTheme.typography.bodySmall,
++                    color = Color.White.copy(alpha = 0.45f),
++                    modifier = Modifier.padding(top = 4.dp),
++                )
++            }
++        }
+ 
+         Spacer(modifier = Modifier.width(12.dp))
+ 
+diff --git a/app/src/main/java/io/chaldeaprjkt/gamespace/ui/viewmodel/SettingsViewModel.kt b/app/src/main/java/io/chaldeaprjkt/gamespace/ui/viewmodel/SettingsViewModel.kt
+index ff9b0d2..9466501 100644
+--- a/app/src/main/java/io/chaldeaprjkt/gamespace/ui/viewmodel/SettingsViewModel.kt
++++ b/app/src/main/java/io/chaldeaprjkt/gamespace/ui/viewmodel/SettingsViewModel.kt
+@@ -73,6 +73,15 @@ class SettingsViewModel @Inject constructor(
+     var autoDnd by mutableStateOf(appSettings.autoDnd)
+         private set
+ 
++    var force120Hz by mutableStateOf(appSettings.force120Hz)
++        private set
++
++    var superPerformanceMode by mutableStateOf(appSettings.superPerformanceMode)
++        private set
++
++    var relaxedThermalPolicy by mutableStateOf(appSettings.relaxedThermalPolicy)
++        private set
++
+     val isBypassSupported = Build.MANUFACTURER.equals("Google", ignoreCase = true) 
+             || SystemProperties.getBoolean("persist.sys.battery_bypass_supported", false)
+ 
+@@ -140,6 +149,21 @@ class SettingsViewModel @Inject constructor(
+         appSettings.autoDnd = enabled
+     }
+ 
++    fun updateForce120Hz(enabled: Boolean) {
++        force120Hz = enabled
++        appSettings.force120Hz = enabled
++    }
++
++    fun updateSuperPerformance(enabled: Boolean) {
++        superPerformanceMode = enabled
++        appSettings.superPerformanceMode = enabled
++    }
++
++    fun updateRelaxedThermal(enabled: Boolean) {
++        relaxedThermalPolicy = enabled
++        appSettings.relaxedThermalPolicy = enabled
++    }
++
+     fun loadRegisteredGames() {
+         val pm = context.packageManager
+         val flags = PackageManager.ApplicationInfoFlags.of(PackageManager.GET_META_DATA.toLong())
+diff --git a/app/src/main/res/values-zh-rCN/strings.xml b/app/src/main/res/values-zh-rCN/strings.xml
+index 0b403f5..f9fc255 100644
+--- a/app/src/main/res/values-zh-rCN/strings.xml
++++ b/app/src/main/res/values-zh-rCN/strings.xml
+@@ -154,6 +154,17 @@
+     <string name="tile_bluetooth">蓝牙</string>
+     <string name="tile_mobile_data">移动数据</string>
+     <string name="tile_touch_boost">触控增强</string>
++
++    <string name="super_mode_title">超级破坏神模式</string>
++    <string name="super_mode_force_120hz_title">游戏会话内强制 120Hz</string>
++    <string name="super_mode_force_120hz_summary">游戏空间会话期间临时将显示刷新率锁定为 120Hz</string>
++    <string name="super_mode_performance_title">高性能锁频</string>
++    <string name="super_mode_performance_summary">游戏会话期间将 CPU、GPU 强制锁定在各自最高频率，并关闭省电模式；结束会话后自动恢复原先的调度与频率限制。</string>
++    <string name="super_mode_thermal_title">放宽温控策略</string>
++    <string name="super_mode_thermal_summary">允许更高持续负载，并保留 53°C 硬保护</string>
++    <string name="super_mode_danger_dialog_title">风险警告</string>
++    <string name="super_mode_danger_dialog_message">此功能可能会对你的手机造成不可逆的损坏，启用此功能前请先确保手机连接外部散热器，如果使用此功能时造成设备损坏等情况，作者既不负责。</string>
++    <string name="super_mode_overheat_warning">手机都53度了，还能把你蛋煎熟了，还玩个极霸！</string>
+     
+     <!-- Content Descriptions (Accessibility) -->
+     <string name="cd_reject">拒接</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 015503d..05ba273 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -226,6 +226,18 @@
+      <string name="auto_dnd_title">Auto Do Not Disturb</string>
+      <string name="auto_dnd_summary">Automatically enable DND while in-game and restore when done</string>
+ 
++     <!-- Super mode (see axionos_porting_bundle) -->
++     <string name="super_mode_title">Super performance mode</string>
++     <string name="super_mode_force_120hz_title">Force 120 Hz in session</string>
++     <string name="super_mode_force_120hz_summary">Temporarily lock peak and minimum refresh rate to 120 Hz while Game Space is active</string>
++     <string name="super_mode_performance_title">Performance frequency lock</string>
++     <string name="super_mode_performance_summary">During a session, lock CPU and GPU at maximum frequency and disable battery saver; values are restored when the session ends</string>
++     <string name="super_mode_thermal_title">Relaxed thermal policy</string>
++     <string name="super_mode_thermal_summary">Allows higher sustained load; 53 °C hardware protection still applies</string>
++     <string name="super_mode_danger_dialog_title">Risk warning</string>
++     <string name="super_mode_danger_dialog_message">These options can stress hardware and cause permanent damage. Use only with adequate cooling. You are solely responsible for any damage from enabling them.</string>
++     <string name="super_mode_overheat_warning">Battery temperature reached 53 °C. Ending the game session for safety.</string>
++
+      <!-- Controller Mapper -->
+      <string name="mapper_press_button">Press a button on your controller or keyboard\u2026</string>
+      <string name="mapper_add_point">Add tap point</string>
